@@ -1,18 +1,20 @@
 /**
- * RaidR Pro Cloudflare Worker (raidr-api)
+ * RaidR Pro Cloudflare Worker (raidr-api) — Direct PayPal REST API + D1 + Private R2
  *
  * Bindings required (Settings -> Bindings):
  *   - DB         (D1 database: raidr-licenses)
  *   - PRO_BUILDS (R2 bucket:   raidr-pro-builds)
  *
  * Secrets required (Settings -> Variables and Secrets):
- *   - RAZORPAY_KEY_ID
- *   - RAZORPAY_KEY_SECRET
- *   - DOWNLOAD_TOKEN_SECRET
+ *   - PAYPAL_CLIENT_ID
+ *   - PAYPAL_CLIENT_SECRET
+ *   - PAYPAL_WEBHOOK_ID       (from PayPal Developer Dashboard -> Webhooks)
+ *   - DOWNLOAD_TOKEN_SECRET   (any random 32+ char string)
  *
  * Optional Plaintext Variables:
- *   - RAZORPAY_CURRENCY        (default: "USD")
- *   - RAZORPAY_AMOUNT_SUBUNITS (default: "450")
+ *   - PAYPAL_MODE             ("sandbox" or "live", default: "sandbox")
+ *   - PAYPAL_AMOUNT           (default: "4.50")
+ *   - PAYPAL_CURRENCY         (default: "USD")
  */
 
 const CORS_HEADERS = {
@@ -26,6 +28,30 @@ function json(data, status = 200) {
     status,
     headers: { "Content-Type": "application/json", ...CORS_HEADERS },
   });
+}
+
+function getPayPalBase(env) {
+  return String(env.PAYPAL_MODE || "sandbox").toLowerCase() === "live"
+    ? "https://api-m.paypal.com"
+    : "https://api-m.sandbox.paypal.com";
+}
+
+async function getPayPalAccessToken(env) {
+  const base = getPayPalBase(env);
+  const auth = btoa(`${env.PAYPAL_CLIENT_ID}:${env.PAYPAL_CLIENT_SECRET}`);
+  const res = await fetch(`${base}/v1/oauth2/token`, {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${auth}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: "grant_type=client_credentials",
+  });
+  const data = await res.json();
+  if (!res.ok || !data.access_token) {
+    throw new Error(`PayPal OAuth failed: ${JSON.stringify(data)}`);
+  }
+  return data.access_token;
 }
 
 async function hmacSha256Hex(secret, message) {
@@ -63,7 +89,7 @@ async function verifyDownloadToken(secret, token) {
   const payload = decodeURIComponent(parts[0]);
   const expected = await hmacSha256Hex(secret, payload);
   if (expected !== parts[1]) return null;
-  const data = JSON.parse(payload);
+  const data = JSON.parse(atob(payload));
   if (!data.exp || data.exp < Math.floor(Date.now() / 1000)) return null;
   return data.key || null;
 }
@@ -89,6 +115,21 @@ async function getLatestManifest(env, channel = "stable") {
   return JSON.parse(await obj.text());
 }
 
+async function ensureLicenseRow(env, paymentId, email = "") {
+  const existing = await env.DB.prepare("SELECT license_key FROM licenses WHERE payment_id = ?")
+    .bind(paymentId)
+    .first();
+  if (existing && existing.license_key) return existing.license_key;
+
+  const licenseKey = generateLicenseKey();
+  await env.DB.prepare(
+    "INSERT INTO licenses (license_key, email, payment_id, status, channel, created_at) VALUES (?, ?, ?, 'active', 'stable', ?)"
+  )
+    .bind(licenseKey, email || "", paymentId, new Date().toISOString())
+    .run();
+  return licenseKey;
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -97,78 +138,136 @@ export default {
 
     const url = new URL(request.url);
 
-    // 1. POST /api/razorpay/create-order
-    if (url.pathname === "/api/razorpay/create-order" && request.method === "POST") {
-      const amount = parseInt(env.RAZORPAY_AMOUNT_SUBUNITS || "450", 10);
-      const currency = (env.RAZORPAY_CURRENCY || "USD").toUpperCase();
-      const receipt = `raidr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const auth = btoa(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`);
+    // 1. POST /api/paypal/create-order
+    if (url.pathname === "/api/paypal/create-order" && request.method === "POST") {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const customId = String(body.custom_id || body.email || "").trim().slice(0, 127);
+        const amount = String(env.PAYPAL_AMOUNT || "4.50");
+        const currency = String(env.PAYPAL_CURRENCY || "USD").toUpperCase();
+        const token = await getPayPalAccessToken(env);
+        const base = getPayPalBase(env);
 
-      const res = await fetch("https://api.razorpay.com/v1/orders", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Basic ${auth}`,
-        },
-        body: JSON.stringify({ amount, currency, receipt }),
-      });
-      const data = await res.json();
-      if (!res.ok) return json({ error: "Order creation failed", details: data }, res.status);
-
-      return json({
-        order_id: data.id,
-        amount: data.amount,
-        currency: data.currency,
-        key_id: env.RAZORPAY_KEY_ID,
-      });
+        const res = await fetch(`${base}/v2/checkout/orders`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            intent: "CAPTURE",
+            purchase_units: [
+              {
+                description: "RaidR Pro (Lifetime)",
+                custom_id: customId || undefined,
+                amount: { currency_code: currency, value: amount },
+              },
+            ],
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.id) {
+          return json({ error: "PayPal order creation failed", details: data }, res.status);
+        }
+        return json({ order_id: data.id, amount, currency });
+      } catch (err) {
+        return json({ error: String(err.message || err) }, 500);
+      }
     }
 
-    // 2. POST /api/razorpay/verify-payment
-    if (url.pathname === "/api/razorpay/verify-payment" && request.method === "POST") {
-      const body = await request.json();
-      const { razorpay_order_id, razorpay_payment_id, razorpay_signature, email = "" } = body || {};
-      if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-        return json({ verified: false, error: "Missing fields" }, 400);
+    // 2. POST /api/paypal/capture-order
+    if (url.pathname === "/api/paypal/capture-order" && request.method === "POST") {
+      try {
+        const body = await request.json();
+        const orderId = String((body && body.order_id) || "").trim();
+        if (!orderId) return json({ verified: false, error: "Missing order_id" }, 400);
+
+        const token = await getPayPalAccessToken(env);
+        const base = getPayPalBase(env);
+        const res = await fetch(`${base}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== "COMPLETED") {
+          return json({ verified: false, error: "Payment capture failed", details: data }, 400);
+        }
+
+        const pu = (data.purchase_units && data.purchase_units[0]) || {};
+        const capture =
+          (pu.payments && pu.payments.captures && pu.payments.captures[0]) || {};
+        const paymentId = capture.id || orderId;
+        const email = (data.payer && data.payer.email_address) || pu.custom_id || "";
+
+        const licenseKey = await ensureLicenseRow(env, paymentId, email);
+        const manifest = await getLatestManifest(env, "stable");
+        let downloadUrl = null;
+        if (manifest && manifest.file) {
+          const dlToken = await createDownloadToken(env.DOWNLOAD_TOKEN_SECRET, manifest.file, 300);
+          downloadUrl = `${url.origin}/api/download?token=${dlToken}`;
+        }
+
+        return json({
+          verified: true,
+          payment_id: paymentId,
+          email,
+          license_key: licenseKey,
+          download_url: downloadUrl,
+        });
+      } catch (err) {
+        return json({ verified: false, error: String(err.message || err) }, 500);
       }
-
-      const expected = await hmacSha256Hex(
-        env.RAZORPAY_KEY_SECRET,
-        `${razorpay_order_id}|${razorpay_payment_id}`
-      );
-      if (expected !== razorpay_signature) {
-        return json({ verified: false, error: "Invalid signature" }, 400);
-      }
-
-      // Create or fetch existing license for this payment_id
-      let existing = await env.DB.prepare("SELECT license_key FROM licenses WHERE payment_id = ?")
-        .bind(razorpay_payment_id)
-        .first();
-      let licenseKey = existing ? existing.license_key : generateLicenseKey();
-
-      if (!existing) {
-        await env.DB.prepare(
-          "INSERT INTO licenses (license_key, email, payment_id, status, channel, created_at) VALUES (?, ?, ?, 'active', 'stable', ?)"
-        )
-          .bind(licenseKey, email, razorpay_payment_id, new Date().toISOString())
-          .run();
-      }
-
-      const manifest = await getLatestManifest(env, "stable");
-      let downloadUrl = null;
-      if (manifest && manifest.file) {
-        const token = await createDownloadToken(env.DOWNLOAD_TOKEN_SECRET, manifest.file, 300);
-        downloadUrl = `${url.origin}/api/download?token=${token}`;
-      }
-
-      return json({
-        verified: true,
-        payment_id: razorpay_payment_id,
-        license_key: licenseKey,
-        download_url: downloadUrl,
-      });
     }
 
-    // 3. POST /api/check-update (called by RaidR Pro .exe)
+    // 3. POST /api/webhooks/paypal (signature-verified webhook handler)
+    if (url.pathname === "/api/webhooks/paypal" && request.method === "POST") {
+      try {
+        const rawBody = await request.text();
+        const event = JSON.parse(rawBody);
+        const accessToken = await getPayPalAccessToken(env);
+        const base = getPayPalBase(env);
+
+        const verifyRes = await fetch(`${base}/v1/notifications/verify-webhook-signature`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            auth_algo: request.headers.get("paypal-auth-algo"),
+            cert_url: request.headers.get("paypal-cert-url"),
+            transmission_id: request.headers.get("paypal-transmission-id"),
+            transmission_sig: request.headers.get("paypal-transmission-sig"),
+            transmission_time: request.headers.get("paypal-transmission-time"),
+            webhook_id: env.PAYPAL_WEBHOOK_ID,
+            webhook_event: event,
+          }),
+        });
+        const verifyData = await verifyRes.json();
+        if (!verifyRes.ok || verifyData.verification_status !== "SUCCESS") {
+          return json({ ok: false, error: "Invalid PayPal webhook signature" }, 400);
+        }
+
+        if (
+          event.event_type === "PAYMENT.SALE.COMPLETED" ||
+          event.event_type === "PAYMENT.CAPTURE.COMPLETED"
+        ) {
+          const resource = event.resource || {};
+          const paymentId = resource.id || event.id;
+          const customId = String(resource.custom_id || resource.custom || "").trim();
+          await ensureLicenseRow(env, paymentId, customId);
+        }
+
+        return json({ ok: true });
+      } catch (err) {
+        return json({ ok: false, error: String(err.message || err) }, 500);
+      }
+    }
+
+    // 4. POST /api/check-update (called by RaidR Pro .exe)
     if (url.pathname === "/api/check-update" && request.method === "POST") {
       const body = await request.json();
       const { license_key, hwid, current_version = "0.0.0" } = body || {};
@@ -183,13 +282,24 @@ export default {
         return json({ update_available: false, error: "Invalid or revoked license key" }, 403);
       }
 
-      // Bind HWID on first launch, enforce on subsequent checks
-      if (!row.hwid) {
-        await env.DB.prepare("UPDATE licenses SET hwid = ? WHERE license_key = ?")
-          .bind(hwid, license_key.trim())
-          .run();
-      } else if (row.hwid !== hwid) {
-        return json({ update_available: false, error: "License is bound to another PC" }, 403);
+      const isSharedKey = row.channel === "trial" || row.hwid === "MULTI";
+      if (isSharedKey) {
+        try {
+          await env.DB.prepare(
+            "INSERT INTO trial_uses (license_key, hwid, last_seen) VALUES (?, ?, ?) " +
+              "ON CONFLICT(license_key, hwid) DO UPDATE SET last_seen = excluded.last_seen"
+          )
+            .bind(license_key.trim(), hwid, new Date().toISOString())
+            .run();
+        } catch (_) {}
+      } else {
+        if (!row.hwid) {
+          await env.DB.prepare("UPDATE licenses SET hwid = ? WHERE license_key = ?")
+            .bind(hwid, license_key.trim())
+            .run();
+        } else if (row.hwid !== hwid) {
+          return json({ update_available: false, error: "License is bound to another PC" }, 403);
+        }
       }
 
       const channel = row.channel || "stable";
@@ -197,7 +307,6 @@ export default {
       if (!manifest || !manifest.version) {
         return json({ update_available: false });
       }
-
       if (!isNewerVersion(manifest.version, current_version)) {
         return json({ update_available: false, version: manifest.version });
       }
@@ -212,13 +321,11 @@ export default {
       });
     }
 
-    // 3B. POST /api/get-download (returns a 5-min signed R2 link for any active license key)
+    // 5. POST /api/get-download (returns a 5-min signed R2 link for any active license key)
     if (url.pathname === "/api/get-download" && request.method === "POST") {
       const body = await request.json();
       const licenseKey = String((body && body.license_key) || "").trim();
-      if (!licenseKey) {
-        return json({ error: "Missing license_key" }, 400);
-      }
+      if (!licenseKey) return json({ error: "Missing license_key" }, 400);
 
       const row = await env.DB.prepare("SELECT * FROM licenses WHERE license_key = ?")
         .bind(licenseKey)
@@ -240,7 +347,7 @@ export default {
       });
     }
 
-    // 4. GET /api/download?token=... (streams .exe from private R2)
+    // 6. GET /api/download?token=... (streams .exe from private R2)
     if (url.pathname === "/api/download" && request.method === "GET") {
       const token = url.searchParams.get("token");
       const r2Key = await verifyDownloadToken(env.DOWNLOAD_TOKEN_SECRET, token);
@@ -259,6 +366,6 @@ export default {
       return new Response(object.body, { headers });
     }
 
-    return new Response("RaidR API is running.", { status: 200, headers: CORS_HEADERS });
+    return new Response("RaidR API (PayPal) is running.", { status: 200, headers: CORS_HEADERS });
   },
 };

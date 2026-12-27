@@ -1174,85 +1174,78 @@ function initDownloadModal() {
         });
     }
 
-    if (proBtn) {
-        proBtn.addEventListener('click', async () => {
-            const cfg = window.RAIDR_PRO_CONFIG || {};
-            const apiBase = String(cfg.apiBaseUrl || '').replace(/\/+$/, '');
-            if (typeof window.Razorpay !== 'function') {
-                setStatus('Payment SDK is still loading. Please try again in a moment.');
-                return;
-            }
+    const paypalContainer = document.getElementById('paypal-button-container');
+    let paypalRendered = false;
 
-            proBtn.disabled = true;
-            if (proBtnLabel) proBtnLabel.textContent = 'Creating order...';
-            clearStatus();
+    function loadAndRenderPayPal() {
+        if (!paypalContainer || paypalRendered) return;
+        const cfg = window.RAIDR_PRO_CONFIG || {};
+        const clientId = String(cfg.paypalClientId || '').trim();
+        const apiBase = String(cfg.apiBaseUrl || '').replace(/\/+$/, '');
+        if (!clientId) {
+            setStatus('PayPal checkout ready — paste your Sandbox or Live Client ID into website/js/config.js (paypalClientId).');
+            return;
+        }
 
-            try {
-                const orderRes = await fetch(`${apiBase}/api/razorpay/create-order`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({})
-                });
-                const orderData = await orderRes.json();
-                if (!orderRes.ok || !orderData.order_id) {
-                    throw new Error(orderData.error || 'Could not create Razorpay order.');
-                }
-
-                const rzp = new window.Razorpay({
-                    key: orderData.key_id || cfg.razorpayKeyId,
-                    order_id: orderData.order_id,
-                    amount: orderData.amount,
-                    currency: orderData.currency,
-                    name: cfg.productName || 'RaidR Pro (Lifetime)',
-                    description: cfg.productDescription || 'One-time payment. Lifetime access.',
-                    theme: { color: cfg.themeColor || '#10B981' },
-                    handler: async function (response) {
-                        if (proBtnLabel) proBtnLabel.textContent = 'Verifying payment...';
-                        try {
-                            const verifyRes = await fetch(`${apiBase}/api/razorpay/verify-payment`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    razorpay_order_id: response.razorpay_order_id,
-                                    razorpay_payment_id: response.razorpay_payment_id,
-                                    razorpay_signature: response.razorpay_signature
-                                })
-                            });
-                            const verifyData = await verifyRes.json();
-                            if (verifyRes.ok && verifyData.verified) {
-                                const keyNote = verifyData.license_key ? ` License Key: ${verifyData.license_key}` : '';
-                                setStatus(`Payment verified! (ID: ${response.razorpay_payment_id}).${keyNote}`, 'success');
-                                if (proBtnLabel) proBtnLabel.textContent = 'Payment Verified ✓';
-                                if (verifyData.download_url) {
-                                    window.location.href = verifyData.download_url;
-                                }
-                            } else {
-                                setStatus(`Verification failed: ${verifyData.error || 'Invalid signature.'}`);
-                                proBtn.disabled = false;
-                                if (proBtnLabel) proBtnLabel.textContent = 'Buy RaidR Pro — $4.50';
-                            }
-                        } catch (verifyErr) {
-                            setStatus('Could not verify payment with server. Keep your payment ID: ' + response.razorpay_payment_id);
-                            proBtn.disabled = false;
-                            if (proBtnLabel) proBtnLabel.textContent = 'Buy RaidR Pro — $4.50';
-                        }
-                    },
-                    modal: {
-                        ondismiss: function () {
-                            proBtn.disabled = false;
-                            if (proBtnLabel) proBtnLabel.textContent = 'Buy RaidR Pro — $4.50';
-                            setStatus('Checkout cancelled. No payment was charged.');
-                        }
+        function renderButtons() {
+            if (!window.paypal || typeof window.paypal.Buttons !== 'function' || paypalRendered) return;
+            paypalRendered = true;
+            window.paypal.Buttons({
+                style: { layout: 'vertical', color: 'gold', shape: 'rect', label: 'paypal', height: 42 },
+                createOrder: async () => {
+                    clearStatus();
+                    const res = await fetch(`${apiBase}/api/paypal/create-order`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({})
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.order_id) {
+                        throw new Error(data.error || 'Could not create PayPal order.');
                     }
-                });
-                rzp.open();
-            } catch (err) {
-                proBtn.disabled = false;
-                if (proBtnLabel) proBtnLabel.textContent = 'Buy RaidR Pro — $4.50';
-                setStatus(err && err.message ? err.message : 'Could not start Razorpay checkout.');
-            }
-        });
+                    return data.order_id;
+                },
+                onApprove: async (data) => {
+                    setStatus('Confirming PayPal payment...', 'success');
+                    const res = await fetch(`${apiBase}/api/paypal/capture-order`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ order_id: data.orderID })
+                    });
+                    const result = await res.json();
+                    if (res.ok && result.verified) {
+                        const keyNote = result.license_key ? ` License Key: ${result.license_key}` : '';
+                        setStatus(`Payment verified! (ID: ${result.payment_id}).${keyNote}`, 'success');
+                        if (result.download_url) {
+                            window.location.href = result.download_url;
+                        }
+                    } else {
+                        setStatus(result.error || 'Could not verify PayPal payment.');
+                    }
+                },
+                onCancel: () => {
+                    setStatus('PayPal checkout cancelled. No payment was charged.');
+                },
+                onError: (err) => {
+                    setStatus(err && err.message ? err.message : 'PayPal checkout error. Please try again.');
+                }
+            }).render('#paypal-button-container');
+        }
+
+        if (window.paypal && typeof window.paypal.Buttons === 'function') {
+            renderButtons();
+            return;
+        }
+        const script = document.createElement('script');
+        script.src = `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(clientId)}&currency=${encodeURIComponent(cfg.currency || 'USD')}`;
+        script.onload = renderButtons;
+        script.onerror = () => setStatus('Could not load PayPal SDK. Check your Client ID in website/js/config.js.');
+        document.head.appendChild(script);
     }
+
+    triggers.forEach(btn => {
+        btn.addEventListener('click', () => setTimeout(loadAndRenderPayPal, 50));
+    });
 
     const keyInput = document.getElementById('modal-key-input');
     const keyBtn = document.getElementById('modal-key-download-btn');
