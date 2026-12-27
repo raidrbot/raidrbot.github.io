@@ -212,6 +212,34 @@ export default {
       });
     }
 
+    // 3B. POST /api/get-download (returns a 5-min signed R2 link for any active license key)
+    if (url.pathname === "/api/get-download" && request.method === "POST") {
+      const body = await request.json();
+      const licenseKey = String((body && body.license_key) || "").trim();
+      if (!licenseKey) {
+        return json({ error: "Missing license_key" }, 400);
+      }
+
+      const row = await env.DB.prepare("SELECT * FROM licenses WHERE license_key = ?")
+        .bind(licenseKey)
+        .first();
+      if (!row || row.status !== "active") {
+        return json({ error: "Invalid or revoked license key" }, 403);
+      }
+
+      const channel = row.channel || "stable";
+      const manifest = await getLatestManifest(env, channel);
+      if (!manifest || !manifest.file) {
+        return json({ error: "No release file available yet" }, 404);
+      }
+
+      const token = await createDownloadToken(env.DOWNLOAD_TOKEN_SECRET, manifest.file, 300);
+      return json({
+        version: manifest.version || "",
+        download_url: `${url.origin}/api/download?token=${token}`,
+      });
+    }
+
     // 4. GET /api/download?token=... (streams .exe from private R2)
     if (url.pathname === "/api/download" && request.method === "GET") {
       const token = url.searchParams.get("token");

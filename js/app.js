@@ -1253,6 +1253,42 @@ function initDownloadModal() {
             }
         });
     }
+
+    const keyInput = document.getElementById('modal-key-input');
+    const keyBtn = document.getElementById('modal-key-download-btn');
+    if (keyInput && keyBtn) {
+        keyBtn.addEventListener('click', async () => {
+            const cfg = window.RAIDR_PRO_CONFIG || {};
+            const apiBase = String(cfg.apiBaseUrl || '').replace(/\/+$/, '');
+            const key = keyInput.value.trim();
+            if (!key) {
+                setStatus('Please enter your RaidR PRO license key.');
+                return;
+            }
+            keyBtn.disabled = true;
+            keyBtn.textContent = 'Checking...';
+            clearStatus();
+            try {
+                const res = await fetch(`${apiBase}/api/get-download`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ license_key: key })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.download_url) {
+                    setStatus(data.error || 'Invalid or revoked license key.');
+                } else {
+                    setStatus(`Key verified! Downloading RaidR PRO ${data.version || ''}...`, 'success');
+                    window.location.href = data.download_url;
+                }
+            } catch (err) {
+                setStatus('Could not verify key right now. Please try again.');
+            } finally {
+                keyBtn.disabled = false;
+                keyBtn.textContent = 'Download Pro';
+            }
+        });
+    }
 }
 
 /* -------------------------------------------------------------
